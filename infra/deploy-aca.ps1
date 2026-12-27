@@ -38,12 +38,16 @@ function Load-DotEnv([string]$path) {
 }
 
 function Apply-ContainerApp([string]$name, [string]$yaml) {
-  $tmp = Join-Path "infra" ".tmp-$name.yaml"
+  $tmp = Join-Path $PSScriptRoot ".tmp-$name.yaml"
   [System.IO.File]::WriteAllText($tmp, ($yaml -replace "`r`n", "`n"), (New-Object System.Text.UTF8Encoding($false)))
   try {
-    $exists = az containerapp show -n $name -g $ResourceGroup --query name -o tsv 2>$null
-    if ($exists) { az containerapp update -n $name -g $ResourceGroup --yaml $tmp | Out-Null }
-    else         { az containerapp create -n $name -g $ResourceGroup --yaml $tmp | Out-Null }
+    $prevEap = $ErrorActionPreference; $ErrorActionPreference = "Continue"
+    az containerapp show -n $name -g $ResourceGroup --query name -o tsv 1>$null 2>$null
+    $existsCode = $LASTEXITCODE
+    $ErrorActionPreference = $prevEap
+    if ($existsCode -eq 0) { az containerapp update -n $name -g $ResourceGroup --yaml $tmp | Out-Null }
+    else                   { az containerapp create -n $name -g $ResourceGroup --yaml $tmp | Out-Null }
+    if ($LASTEXITCODE -ne 0) { throw "Azure CLI failed deploying $name (exit $LASTEXITCODE)." }
     Write-Host "  Deployed $name" -ForegroundColor Green
   } finally {
     if (Test-Path $tmp) { Remove-Item $tmp -Force }
@@ -55,8 +59,24 @@ if (-not $envMap.Contains($StorageConnKey)) { throw "Key '$StorageConnKey' missi
 
 Write-Host "1/5 Ensuring Resource Group & Container Apps Environment..." -ForegroundColor Cyan
 az group create -n $ResourceGroup -l $Location | Out-Null
-az containerapp env create -n $EnvName -g $ResourceGroup -l $Location | Out-Null
-$envId = az containerapp env show -n $EnvName -g $ResourceGroup --query id -o tsv
+if ($LASTEXITCODE -ne 0) { throw "Failed creating/verifying resource group '$ResourceGroup'." }
+$prevEap = $ErrorActionPreference; $ErrorActionPreference = "Continue"
+$envJson = az containerapp env show -n $EnvName -g $ResourceGroup --query "{id:id,mode:properties.environmentMode}" -o json 2>$null
+$envCode = $LASTEXITCODE
+$ErrorActionPreference = $prevEap
+if ($envCode -eq 0 -and $envJson) {
+  $envObj = $envJson | ConvertFrom-Json
+  if ($envObj.mode -eq "Express") {
+    throw "'$EnvName' is an Express environment. Delete it or use another -EnvName."
+  }
+  $envId = $envObj.id
+  Write-Host "  Reusing environment '$EnvName' ($($envObj.mode))" -ForegroundColor Green
+} else {
+  az containerapp env create -n $EnvName -g $ResourceGroup -l $Location --logs-destination none --enable-workload-profiles | Out-Null
+  if ($LASTEXITCODE -ne 0) { throw "Failed creating environment '$EnvName'." }
+  $envId = az containerapp env show -n $EnvName -g $ResourceGroup --query id -o tsv
+  if ($LASTEXITCODE -ne 0 -or -not $envId) { throw "Failed reading environment ID for '$EnvName'." }
+}
 
 if (-not $SkipPush) {
   Write-Host "2/5 Building & pushing images to ghcr.io/$owner..." -ForegroundColor Cyan
@@ -77,11 +97,13 @@ properties:
   configuration:
     ingress:
       external: false
+      allowInsecure: false
       targetPort: 6379
+      exposedPort: 6379
       transport: tcp
   template:
     containers:
-      - name: redis
+      - name: pulsereel-redis
         image: redis:7-alpine
         resources: { cpu: 0.25, memory: 0.5Gi }
     scale: { minReplicas: 1, maxReplicas: 1 }
@@ -124,7 +146,7 @@ location: $Location
 properties:
   managedEnvironmentId: $envId
   configuration:
-    ingress: { external: true, targetPort: 3000, transport: auto }
+    ingress: { external: true, allowInsecure: false, targetPort: 3000, transport: auto }
 $regBlock    secrets:
 $secretsBlock
   template:
@@ -184,7 +206,7 @@ location: $Location
 properties:
   managedEnvironmentId: $envId
   configuration:
-    ingress: { external: true, targetPort: 80, transport: auto }
+    ingress: { external: true, allowInsecure: false, targetPort: 80, transport: auto }
 $regBlock$feSecretsCfg  template:
     containers:
       - name: frontend
