@@ -1,0 +1,13 @@
+# KEDA scale-to-zero rule for pulsereel-media-worker
+# Scales 0 -> 5 replicas based on Azure Storage Queue depth ('video-jobs')
+scale:
+  minReplicas: 0
+  maxReplicas: 5
+  rules:
+    - name: video-jobs-queue-scaler
+      azureQueue:
+        queueName: video-jobs
+        queueLength: 1
+        auth:
+          - secretRef: storage-conn
+            triggerParameter: connection

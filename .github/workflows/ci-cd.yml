@@ -1,0 +1,112 @@
+name: PulseReel CI/CD (Lint + Jest + Trivy + GHCR + ACA)
+
+on:
+  push:
+    branches: ["main"]
+  pull_request:
+    branches: ["main"]
+
+permissions:
+  contents: read
+  packages: write
+  id-token: write
+
+env:
+  RESOURCE_GROUP: ${{ vars.RESOURCE_GROUP }}
+
+jobs:
+  build-test-scan-deploy:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      - name: Lint and unit test api-service
+        working-directory: api-service
+        run: |
+          if [ -f package-lock.json ]; then npm ci; else npm install; fi
+          npm run lint
+          npm test
+
+      - name: Syntax check worker and frontend
+        run: |
+          for f in media-worker/src/*.js; do node --check "$f"; done
+          node --input-type=module --check < frontend/app.js
+
+      - name: Prepare image metadata
+        id: meta
+        run: |
+          OWNER=$(echo "${{ github.repository_owner }}" | tr '[:upper:]' '[:lower:]')
+          echo "owner=${OWNER}" >> "$GITHUB_OUTPUT"
+          echo "tag=sha-${GITHUB_SHA::7}" >> "$GITHUB_OUTPUT"
+
+      - name: Build Docker images
+        run: |
+          OWNER="${{ steps.meta.outputs.owner }}"
+          TAG="${{ steps.meta.outputs.tag }}"
+          docker build -t "ghcr.io/${OWNER}/pulsereel-api:${TAG}" -t "ghcr.io/${OWNER}/pulsereel-api:latest" ./api-service
+          docker build -t "ghcr.io/${OWNER}/pulsereel-worker:${TAG}" -t "ghcr.io/${OWNER}/pulsereel-worker:latest" ./media-worker
+          docker build -t "ghcr.io/${OWNER}/pulsereel-frontend:${TAG}" -t "ghcr.io/${OWNER}/pulsereel-frontend:latest" ./frontend
+
+      - name: Trivy scan (HIGH report + CRITICAL blocking gate)
+        run: |
+          OWNER="${{ steps.meta.outputs.owner }}"
+          TAG="${{ steps.meta.outputs.tag }}"
+          for img in pulsereel-api pulsereel-worker pulsereel-frontend; do
+            echo "=== ${img} HIGH report ==="
+            docker run --rm -v /var/run/docker.sock:/var/run/docker.sock \
+              aquasec/trivy:latest image --exit-code 0 --severity HIGH --ignore-unfixed \
+              "ghcr.io/${OWNER}/${img}:${TAG}"
+            echo "=== ${img} CRITICAL gate ==="
+            docker run --rm -v /var/run/docker.sock:/var/run/docker.sock \
+              aquasec/trivy:latest image --exit-code 1 --severity CRITICAL --ignore-unfixed \
+              "ghcr.io/${OWNER}/${img}:${TAG}"
+          done
+
+      - name: Push images to ghcr.io
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+        run: |
+          OWNER="${{ steps.meta.outputs.owner }}"
+          TAG="${{ steps.meta.outputs.tag }}"
+          echo "${{ secrets.GITHUB_TOKEN }}" | docker login ghcr.io -u "${{ github.actor }}" --password-stdin
+          for img in pulsereel-api pulsereel-worker pulsereel-frontend; do
+            docker push "ghcr.io/${OWNER}/${img}:${TAG}"
+            docker push "ghcr.io/${OWNER}/${img}:latest"
+          done
+
+      - name: Azure Login (OIDC)
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+        uses: azure/login@v2
+        with:
+          client-id: ${{ secrets.AZURE_CLIENT_ID }}
+          tenant-id: ${{ secrets.AZURE_TENANT_ID }}
+          subscription-id: ${{ secrets.AZURE_SUBSCRIPTION_ID }}
+
+      - name: Roll Container Apps & run /health smoke test
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+        run: |
+          OWNER="${{ steps.meta.outputs.owner }}"
+          TAG="${{ steps.meta.outputs.tag }}"
+          az containerapp update -n pulsereel-api -g "${{ env.RESOURCE_GROUP }}" \
+            --image "ghcr.io/${OWNER}/pulsereel-api:${TAG}"
+          az containerapp update -n pulsereel-media-worker -g "${{ env.RESOURCE_GROUP }}" \
+            --image "ghcr.io/${OWNER}/pulsereel-worker:${TAG}"
+          az containerapp update -n pulsereel-frontend -g "${{ env.RESOURCE_GROUP }}" \
+            --image "ghcr.io/${OWNER}/pulsereel-frontend:${TAG}"
+
+          API_FQDN=$(az containerapp show -n pulsereel-api -g "${{ env.RESOURCE_GROUP }}" --query properties.configuration.ingress.fqdn -o tsv)
+          FE_FQDN=$(az containerapp show -n pulsereel-frontend -g "${{ env.RESOURCE_GROUP }}" --query properties.configuration.ingress.fqdn -o tsv)
+          for i in $(seq 1 12); do
+            BODY=$(curl -fsS "https://${API_FQDN}/health" || true)
+            if echo "$BODY" | grep -q '"status":"ok"'; then
+              echo "API healthy: $BODY"
+              break
+            fi
+            [ "$i" -eq 12 ] && { echo "API smoke test failed"; exit 1; }
+            sleep 5
+          done
+          curl -fsS "https://${FE_FQDN}/healthz" | grep -q "ok"
+          echo "Frontend healthy: https://${FE_FQDN}"

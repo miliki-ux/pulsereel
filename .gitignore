@@ -1,0 +1,9 @@
+.env
+.env.*
+!.env.example
+node_modules/
+*.log
+.DS_Store
+Thumbs.db
+infra/.tmp-*.yaml
+tests/load/k6-summary.json

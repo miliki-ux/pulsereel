@@ -1,0 +1,19 @@
+{
+  "name": "pulsereel-media-worker",
+  "version": "1.0.0",
+  "description": "PulseReel async FFmpeg transcoding and Azure AI worker (COM769 CW2)",
+  "main": "src/worker.js",
+  "license": "MIT",
+  "scripts": {
+    "start": "node src/worker.js"
+  },
+  "dependencies": {
+    "@azure/ai-language-text": "^1.1.0",
+    "@azure/cosmos": "^4.2.0",
+    "@azure/storage-blob": "^12.26.0",
+    "@azure/storage-queue": "^12.26.0",
+    "applicationinsights": "^3.0.0",
+    "dotenv": "^16.4.7",
+    "redis": "^4.7.0"
+  }
+}
