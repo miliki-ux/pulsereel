@@ -226,5 +226,9 @@ Apply-ContainerApp "pulsereel-frontend" $feYaml
 $feFqdn = az containerapp show -n pulsereel-frontend -g $ResourceGroup --query properties.configuration.ingress.fqdn -o tsv
 
 az containerapp update -n pulsereel-api -g $ResourceGroup --set-env-vars "$CorsOriginKey=https://$feFqdn" | Out-Null
-az storage cors add --services b --methods GET PUT HEAD OPTIONS --origins "https://$feFqdn" --allowed-headers "*" --exposed-headers "*" --max-age 3600 --account-name $StorageAccount --auth-mode login | Out-Null
+$storageConn = $envMap[$StorageConnKey]
+$existingCors = az storage cors list --services b --connection-string $storageConn -o json
+if ($existingCors -notmatch [regex]::Escape("https://$feFqdn")) {
+  az storage cors add --services b --methods GET PUT HEAD OPTIONS --origins "https://$feFqdn" --allowed-headers "*" --exposed-headers "*" --max-age 3600 --connection-string $storageConn | Out-Null
+}
 Write-Host "`nDone! Frontend: https://$feFqdn | API: https://$apiFqdn/health" -ForegroundColor Yellow
